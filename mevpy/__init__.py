@@ -11,6 +11,7 @@ Quick start::
 """
 from .bootstrap import BootstrapResult, bootstrap, percentile_interval
 from .core import MEVD, FitError, InversionError
+from .crossval import CrossValidation, cross_validate
 from .gamma import GammaLMOM
 from .ordinary import OrdinaryDistribution, ScipyOrdinary
 from .weibull import WeibullPWM
@@ -18,5 +19,6 @@ from .windows import WindowedFits, bootstrap_windowed, fit_windowed
 
 __all__ = ["MEVD", "FitError", "InversionError", "OrdinaryDistribution", "ScipyOrdinary",
            "WeibullPWM", "GammaLMOM", "fit_windowed", "WindowedFits", "bootstrap",
-           "bootstrap_windowed", "BootstrapResult", "percentile_interval"]
+           "bootstrap_windowed", "BootstrapResult", "percentile_interval", "cross_validate",
+           "CrossValidation"]
 __version__ = "2.0.0"

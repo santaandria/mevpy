@@ -1,5 +1,6 @@
 """Daily rainfall example: MEVD fit, CDF and quantiles, bootstrap return levels,
-and a sliding-window comparison of MEV and GEV return levels.
+a sliding-window comparison of MEV and GEV return levels, and a Monte Carlo
+cross-validation of the MEV.
 
 The sliding-window comparison follows ``slideover`` of mevpy v1 (E. Zorzetto).
 
@@ -21,6 +22,10 @@ Method
              paired interval.  Percentile intervals (--ci-level 0.90).  The
              draws of each window come from SeedSequence(seed, spawn_key=
              (end_year,)), so results do not depend on --n-jobs.
+  cross-validation  all valid years; in each of --cv-iter iterations a fraction
+             (--cv-fractions, 0.5 to 0.8) of them, drawn at random, calibrates
+             the MEV (yearly Weibull) and the other years' annual maxima validate
+             it (mevpy.crossval).
 
 Run
   python examples/rainfall_example.py --data data/pd.csv
@@ -38,6 +43,11 @@ Outputs in --outdir (default ./mevpy_output/rainfall/)
   exclusions.csv          failed bootstrap estimates per window, Tr, model, reason
   year_table.csv          completeness, validity, event count, annual maximum
   rolling_Tr<T>.pdf       return levels per window with bootstrap bands
+  cv_fse.csv              cross-validation: FSE, bias and error percentiles per
+                          calibration fraction and return period
+  cv_fse.pdf              FSE against return period, one line per fraction
+  cv_qq.pdf               paired Q-Q plot of MEV quantiles against validation
+                          maxima, one panel per fraction
 """
 from __future__ import annotations
 
@@ -51,7 +61,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # run without installing
-from mevpy import MEVD, FitError, WeibullPWM, bootstrap, percentile_interval  # noqa: E402
+from mevpy import MEVD, FitError, WeibullPWM, bootstrap, cross_validate, percentile_interval  # noqa: E402
 from mevpy import rainfall  # noqa: E402
 from mevpy.bootstrap import OK, bootstrap_indices  # noqa: E402
 from mevpy.gev import fit_gev, gev_return_levels  # noqa: E402
@@ -210,6 +220,27 @@ def plot_return_levels(model, gev_fit, amax, boot, path, gev_method):
     plt.close(fig)
 
 
+def plot_cross_validation(results, path_fse, path_qq):
+    """FSE of every split on one plot; one Q-Q panel per split."""
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots()
+    for cv in results:
+        cv.plot_fse(ax, label=f"{cv.cal_fraction:.0%} calibration ({cv.n_cal}/{cv.n_val} years)")
+    ax.set(xlabel="return period [years]", ylim=(0, None))
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.legend()
+    fig.savefig(path_fse)
+    plt.close(fig)
+    fig, axes = plt.subplots(1, len(results), figsize=(2.8 * len(results), 2.8), squeeze=False,
+                             layout="constrained")
+    for ax, cv in zip(axes[0], results):
+        cv.plot_qq(ax)
+        ax.set(title=f"{cv.cal_fraction:.0%} calibration", xlabel="observed annual maximum [mm]",
+               ylabel="MEV quantile [mm]")
+    fig.savefig(path_qq)
+    plt.close(fig)
+
+
 # --------------------------------------------------------------------------
 def main(argv=None):
     p = argparse.ArgumentParser(description="MEVD rainfall example and MEV vs GEV sliding windows")
@@ -228,7 +259,11 @@ def main(argv=None):
     p.add_argument("--min-valid-count", type=int, default=10)
     p.add_argument("--min-valid-frac", type=float, default=0.90)
     p.add_argument("--n-jobs", type=int, default=os.cpu_count() or 1)
-    p.add_argument("--skip-rolling", action="store_true", help="only the single-window demo")
+    p.add_argument("--skip-rolling", action="store_true", help="no sliding-window comparison")
+    p.add_argument("--cv-fractions", type=float, nargs="+", default=[0.5, 0.8],
+                   help="calibration fractions for the cross-validation (0.5 to 0.8)")
+    p.add_argument("--cv-iter", type=int, default=1000, help="cross-validation iterations")
+    p.add_argument("--skip-cv", action="store_true", help="no cross-validation")
     a = p.parse_args(argv)
     out = Path(a.outdir)
     out.mkdir(parents=True, exist_ok=True)
@@ -289,6 +324,26 @@ def main(argv=None):
             plot_rolling(w, T, out / f"rolling_Tr{T:g}.pdf", a.gev_method)
         print("Excluded bootstrap estimates (all windows):")
         print(summary.groupby(["Tr", "model"])[["n_boot", "n_excluded"]].sum().to_string())
+
+    # 6. Monte Carlo cross-validation ------------------------------------------
+    if not a.skip_cv:
+        valid = table.index[table["valid"]].to_numpy()
+        cv_values, cv_blocks = rainfall.ordinary_daily_events(daily, a.thresh, valid)
+        results, rows = [], []
+        for frac in a.cv_fractions:
+            cv = cross_validate(cv_values, cv_blocks, WeibullPWM(a.thresh), cal_fraction=frac,
+                                n_iter=a.cv_iter, random_state=a.seed, block_index=valid,
+                                n_jobs=a.n_jobs)
+            results.append(cv)
+            rows.append(cv.summary().assign(cal_fraction=cv.cal_fraction, n_cal=cv.n_cal)
+                        .reset_index().set_index(["cal_fraction", "T"]))
+            s = cv.summary()
+            pick = s.index[np.unique(np.searchsorted(s.index, [2, 10, 50, s.index[-1]]))]
+            print(f"\nCross-validation, {cv.n_cal} calibration / {cv.n_val} validation years, "
+                  f"{a.cv_iter} iterations ({cv.n_failed} failed):")
+            print(s.loc[pick, ["fse", "bias", "error_p05", "error_p95", "n_valid"]].round(3).to_string())
+        pd.concat(rows).to_csv(out / "cv_fse.csv")
+        plot_cross_validation(results, out / "cv_fse.pdf", out / "cv_qq.pdf")
     print(f"\nResults written to {out.resolve()}")
 
 

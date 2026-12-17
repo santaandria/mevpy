@@ -47,9 +47,10 @@ The package provides:
 | `mevpy/rainfall.py` | daily-rainfall preprocessing: CSV reader, yearly completeness, event extraction |
 | `mevpy/gamma.py` | `GammaLMOM`: two-parameter Gamma fitted by L-moments (A. Miniussi) |
 | `mevpy/windows.py` | `fit_windowed`, `WindowedFits`: multi-annual windows on random calibration samples (A. Miniussi); `bootstrap_windowed`: block bootstrap with window refitting |
+| `mevpy/crossval.py` | `cross_validate`, `CrossValidation`: Monte Carlo cross-validation, FSE by return period, Q-Q plot |
 | `mevpy/flood.py` | `select_independent_peaks`: independent flood peaks of a daily series (A. Miniussi) |
 | `mevpy/gev.py` | GEV benchmark: `fit_gev` (L-moments by default, or multi-start MLE), `gev_return_levels` |
-| `examples/rainfall_example.py` | complete rainfall application, including the sliding-window MEV vs GEV comparison |
+| `examples/rainfall_example.py` | complete rainfall application, including the sliding-window MEV vs GEV comparison and a cross-validation |
 | `examples/flood_example.py` | flood application: peaks, windowed Gamma fits, MEV-Gamma quantiles (A. Miniussi) |
 | `tests/` | unit and regression tests |
 
@@ -203,6 +204,29 @@ Each replicate draws M whole years with replacement, cuts them in the order draw
 - **Failures.** A failed replicate return level is NaN and its `status` holds the error message. It is excluded only from that return period's interval, and it is counted in `n_valid` and listed by `failures()`.
 - **Random state.** `random_state` accepts anything `numpy.random.default_rng` does (None, int, `SeedSequence`, `Generator`). The draws are `rng.integers(0, M, size=(n_boot, M))`. `res.indices` lets other statistics, such as a GEV fit, be computed on the same draws, giving paired intervals.
 
+## Cross-validation
+
+`cross_validate` measures how well the MEVD predicts annual maxima it was not fitted to (Monte Carlo cross-validation, as in Zorzetto et al. 2016 and Miniussi et al. 2020):
+
+```python
+from mevpy import WeibullPWM, cross_validate
+cv = cross_validate(values, blocks, WeibullPWM(loc=1.0), cal_fraction=0.5, n_iter=1000,
+                    random_state=0, block_index=valid_years, n_jobs=8)
+cv.summary()        # per return period: fse, bias, error_p05, error_p50, error_p95, n_valid
+cv.plot_fse()       # FSE against return period
+cv.plot_qq()        # paired Q-Q plot
+```
+
+- **Split.** Each iteration draws a fraction `cal_fraction` (0.5 to 0.8) of the M blocks at random, without replacement, and fits the MEVD to them. The other L blocks validate it. With `window` > 1, theta is fitted on windows of that many calibration blocks (`fit_windowed`), and the calibration size is rounded to whole windows; `cv.n_cal` and `cv.n_val` give the sizes used.
+- **Comparison.** The sorted validation maxima x_(k) get the plotting positions F_k = k/(L+1), i.e. return periods T_k = (L+1)/(L+1−k). They are compared with the quantiles q_k of the same iteration's MEVD: relative error e_k = (q_k − x_(k))/x_(k).
+- **Fractional standard error.** FSE(T_k) = sqrt(mean of e_k² over iterations). `summary()` also gives the mean error (bias) and its 5th, 50th and 95th percentiles.
+- **Q-Q plot.** `plot_qq()` shows every (iteration, rank) pair, the MEVD quantile against the observed maximum, with the 1:1 line. The pairs come from the same iteration, so the plot shows prediction errors, not only the spread of each side.
+- **Choosing the split.** A larger calibration fraction gives the model more data, but leaves fewer validation years: the largest testable return period is L + 1, and the observed quantiles are noisier.
+- **Validation maxima** are the largest event of each validation block. This equals the annual maximum when every value that can be the maximum is an event, as for daily rainfall above the threshold or independent flood peaks.
+- **Failures.** An iteration with a window that cannot be fitted is left out of all statistics and counted in `n_failed`; a failed quantile inversion is left out of its return period only. `n_valid` gives the iterations used.
+- **Not a confidence interval.** All iterations are subsets of the same record: the errors describe predictions from samples of the calibration size, not the uncertainty of an estimate from all years (see [Bootstrap](#bootstrap)).
+- **Speed.** The quantile inversions dominate (about 0.3 s per iteration for 140 calibration years). `n_jobs` runs them in parallel; the draws are made first, so results do not depend on it.
+
 ## GEV benchmark
 
 `mevpy.gev.fit_gev(amax, method=...)` fits a GEV to block maxima for comparison with the MEVD. Parameters follow scipy, `(c, loc, scale)` with c = −ξ. Failures are reported in `GevFit.status`, never raised.
@@ -241,7 +265,8 @@ model = MEVD.fit(values, blocks, WeibullPWM(loc=1.0), block_index=years)
 python examples/rainfall_example.py --data data/pd.csv                   # 500 replicates, all cores
 python examples/rainfall_example.py --data data/pd.csv --tr 100 200 --nboot 1000 --n-jobs 16 --outdir examples/output/rainfall/
 python examples/rainfall_example.py --data data/pd.csv --gev-method mle          # GEV by maximum likelihood
-python examples/rainfall_example.py --data data/pd.csv --skip-rolling            # single-window demo only
+python examples/rainfall_example.py --data data/pd.csv --skip-rolling --skip-cv  # single-window demo only
+python examples/rainfall_example.py --data data/pd.csv --skip-rolling --cv-fractions 0.6 0.7   # other splits
 ```
 
 The example uses a daily rainfall record from 1725 to 2019 in mm. Fourteen years are missing (1765–67, 1815–22, 1838–40), leaving 281 valid years, none of them dry.
@@ -252,7 +277,8 @@ The script:
 1. reads and prepares the data;
 2. fits the MEVD to the most recent 30-year window and prints the per-year parameters, CDF values and quantiles;
 3. computes MEV return levels with bootstrap intervals, next to the GEV;
-4. runs the sliding-window comparison of MEV and GEV return levels. Each window's valid years are resampled with replacement, and the same draws are used for both models, so the MEV − GEV difference has a paired interval. The draws of each window come from `SeedSequence(seed, spawn_key=(end_year,))`, so results do not depend on the number of processes.
+4. runs the sliding-window comparison of MEV and GEV return levels. Each window's valid years are resampled with replacement, and the same draws are used for both models, so the MEV - GEV difference has a paired interval. The draws of each window come from `SeedSequence(seed, spawn_key=(end_year,))`, so results do not depend on the number of processes;
+5. cross-validates the MEV on all 281 valid years, by default with 50 % and 80 % of the years for calibration and 1000 iterations each (`--cv-fractions`, `--cv-iter`).
 
 Outputs (default directory `./mevpy_output/rainfall/`; those of the second command are in `examples/output/rainfall/`):
 
@@ -264,8 +290,10 @@ Outputs (default directory `./mevpy_output/rainfall/`; those of the second comma
 | `exclusions.csv` | failed bootstrap estimates per window, return period, model and reason |
 | `year_table.csv` | completeness, validity, event count and annual maximum per year |
 | `rolling_Tr<T>.pdf` | return levels per window with bootstrap bands |
+| `cv_fse.csv` | cross-validation: FSE, bias and error percentiles per calibration fraction and return period |
+| `cv_fse.pdf`, `cv_qq.pdf` | FSE against return period for each split; paired Q-Q plot, one panel per split |
 
-With L-moments, the full run (261 windows × 500 replicates) takes about 20 s on 14 cores. Maximum likelihood takes several minutes.
+With L-moments, the full run (261 windows × 500 replicates) takes about 20 s on 14 cores. Maximum likelihood takes several minutes. The cross-validation adds about 50 s on 16 cores (two splits × 1000 iterations).
 
 ## Flood peaks and flood example
 
